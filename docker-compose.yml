@@ -1,0 +1,53 @@
+# Production-style stack (the API only; the UI is the carteirinha_virtual tab).
+# The data lives in the corujao's PostgreSQL (the `atenadados` service of the
+# corujao project), reached over the shared cpe-proxy network: start the
+# corujao first. Only the grading files (raw csv, marked sheets) are kept here.
+# For development with live code reload, see docker-compose.dev.yml.
+services:
+  api:
+    build:
+      context: ./back
+      dockerfile: Dockerfile
+    container_name: cpe-api
+    environment:
+      # Same database and application user as the corujao (its .env): put
+      # DB_NAME, DB_APP_USER and DB_APP_PASSWORD in a .env next to this file.
+      # A missing one stops the container at `python -m db.check`, which names it.
+      DB_HOST: ${DB_HOST:-atenadados}
+      DB_PORT: ${DB_PORT:-5432}
+      DB_NAME: ${DB_NAME}
+      DB_APP_USER: ${DB_APP_USER:-atenadados_app}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD}
+      # The files of each grading survive rebuilds in the grading-files volume
+      CPE_ARTIFACTS_DIR: /var/lib/cpe/gradings
+      CPE_API_HOST: 0.0.0.0
+      CPE_API_PORT: 8001
+      # Browser origins of the UI (the "Correção de Provas" tab of the
+      # carteirinha_virtual), comma-separated. Set CPE_CORS_ORIGINS in the .env;
+      # without it the browser cannot call the API.
+      CPE_CORS_ORIGINS: ${CPE_CORS_ORIGINS:-http://localhost:5173}
+    # Not published on the host: the reverse proxy reaches it over the external
+    # cpe-proxy network. docker-compose.dev.yml publishes it for development.
+    expose:
+      - "8001"
+    networks:
+      - cpe-proxy
+    volumes:
+      - grading-files:/var/lib/cpe
+    healthcheck:
+      # The image has no curl; Python is always there
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+networks:
+  cpe-proxy:
+    external: true
+
+volumes:
+  # The old sqlite-data volume (SQLite database of earlier versions) is left
+  # untouched; remove it by hand with `docker volume rm` once it is not needed.
+  grading-files:
