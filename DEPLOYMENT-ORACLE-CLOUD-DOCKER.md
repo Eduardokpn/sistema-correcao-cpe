@@ -19,7 +19,7 @@ Use esta opção quando você quiser:
 - `grading-files` → volume com os arquivos de cada correção (planilha bruta e
   folhas marcadas)
 - proxy reverso (Caddy, no repositório `deploy-servidor`) → publica a API em
-  `/cpecorrige/api/` pela rede `cpe-proxy`
+  `/correcao-simulado/api/` pela rede `cpe-proxy`
 
 A interface é a aba **Correção de Provas** da carteirinha_virtual (hospedada na
 Vercel), que chama a API pelo navegador. Por isso a origem da carteirinha
@@ -28,7 +28,7 @@ foi removido.
 
 A estrutura fica assim:
 
-- API publicada pelo proxy reverso em `https://DOMINIO/cpecorrige/api/`
+- API publicada pelo proxy reverso em `https://DOMINIO/correcao-simulado/api/`
 - dados no banco do corujao (alunos, simulados, resultados e respostas)
 
 ---
@@ -237,7 +237,7 @@ Resposta esperada:
 ### Pelo proxy reverso
 
 ```bash
-curl https://DOMINIO/cpecorrige/api/health
+curl https://DOMINIO/correcao-simulado/api/health
 ```
 
 ### CORS
@@ -246,7 +246,7 @@ A resposta precisa trazer `access-control-allow-origin` com a origem da
 carteirinha:
 
 ```bash
-curl -si -H "Origin: https://URL-DA-CARTEIRINHA.vercel.app" https://DOMINIO/cpecorrige/api/health | grep -i access-control
+curl -si -H "Origin: https://URL-DA-CARTEIRINHA.vercel.app" https://DOMINIO/correcao-simulado/api/health | grep -i access-control
 ```
 
 ---
