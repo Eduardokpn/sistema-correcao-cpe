@@ -12,11 +12,12 @@ services:
     environment:
       # Same database and application user as the corujao (its .env): put
       # DB_NAME, DB_APP_USER and DB_APP_PASSWORD in a .env next to this file.
+      # A missing one stops the container at `python -m db.check`, which names it.
       DB_HOST: ${DB_HOST:-atenadados}
       DB_PORT: ${DB_PORT:-5432}
-      DB_NAME: ${DB_NAME:?defina DB_NAME no .env (o mesmo do corujao)}
+      DB_NAME: ${DB_NAME}
       DB_APP_USER: ${DB_APP_USER:-atenadados_app}
-      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?defina DB_APP_PASSWORD no .env (o mesmo do corujao)}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD}
       # The files of each grading survive rebuilds in the grading-files volume
       CPE_ARTIFACTS_DIR: /var/lib/cpe/gradings
       CPE_API_HOST: 0.0.0.0
