@@ -1,7 +1,7 @@
 """Aggregations behind the four teacher questions.
 
 Built on the long-format rows from db.repositories.queries, so the numbers
-always match what the dashboard charts show.
+always match what the dashboard charts show. A "class" is a turno.
 """
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from db.repositories.queries import (
     ERRO,
     NAO_RESPONDEU,
     list_exams,
-    list_subjects,
     long_format_rows,
 )
 
@@ -43,75 +42,64 @@ class PerformanceSummary:
 
 
 def student_performance_in_subject(
-    session: Session, student_id: int, subject_id: int
+    session: Session, student_id, subject: str
 ) -> PerformanceSummary:
-    """Q1: how a student did in a given subject (área), across all their sheets."""
-    rows = long_format_rows(session, student_id=student_id, subject_id=subject_id)
+    """Q1: how a student did in a given área (disciplina), across all their exams."""
+    rows = long_format_rows(session, student_id=student_id, subject=subject)
     return PerformanceSummary.from_rows(rows)
 
 
-def student_performance_in_exam(
-    session: Session, student_id: int, exam_id: int
-) -> PerformanceSummary:
+def student_performance_in_exam(session: Session, student_id, exam_id) -> PerformanceSummary:
     """Q2: how a student did in a given exam."""
     rows = long_format_rows(session, student_id=student_id, exam_id=exam_id)
     return PerformanceSummary.from_rows(rows)
 
 
-def class_performance_in_exam(
-    session: Session, class_id: int, exam_id: int
-) -> PerformanceSummary:
-    """Q3: how the whole class did in a given exam."""
+def class_performance_in_exam(session: Session, class_id: str, exam_id) -> PerformanceSummary:
+    """Q3: how a whole turno did in a given exam."""
     rows = long_format_rows(session, class_id=class_id, exam_id=exam_id)
     return PerformanceSummary.from_rows(rows)
 
 
 @dataclass
 class TrendPoint:
-    """One exam's accuracy for a class, with the time axis attached."""
+    """One exam's accuracy for a turno, with the time axis attached."""
 
-    exam_id: int
+    exam_id: object
     exam_name: str
     applied_on: Optional[date]
-    sequence: Optional[int]
     summary: PerformanceSummary
-    # Per-subject accuracy for this exam: {subject_name: taxa_acerto}
+    # Per-área accuracy for this exam: {área: taxa_acerto}
     by_subject: Dict[str, float] = field(default_factory=dict)
 
 
-def class_improvement_over_time(
-    session: Session, class_id: int
-) -> List[TrendPoint]:
-    """Q4: is the class improving over time - overall and per subject.
+def class_improvement_over_time(session: Session, class_id: str) -> List[TrendPoint]:
+    """Q4: is the turno improving over time - overall and per área.
 
-    One point per exam the class sat, ordered by the exam's time axis
-    (sequence then applied_on). Each point carries the overall accuracy and a
-    per-subject breakdown so the front-end can draw both.
+    One point per exam the turno sat, in the order the exams were applied.
     """
-    exams = list_exams(session)
-    subjects = list_subjects(session)
+    rows = long_format_rows(session, class_id=class_id)
+    rows_by_exam: Dict[str, List[Dict[str, object]]] = {}
+    for row in rows:
+        rows_by_exam.setdefault(row["Simulado"], []).append(row)
 
     points: List[TrendPoint] = []
-    for exam in exams:
-        rows = long_format_rows(session, class_id=class_id, exam_id=exam.id)
-        if not rows:
-            # The class did not sit this exam - skip it from the trend
+    for exam in list_exams(session):
+        exam_rows = rows_by_exam.pop(exam.nome, None)
+        if not exam_rows:
+            # The turno did not sit this exam - skip it from the trend
             continue
-        summary = PerformanceSummary.from_rows(rows)
         by_subject: Dict[str, float] = {}
-        for subject in subjects:
-            subject_rows = [row for row in rows if row["Área"] == subject.name]
-            if subject_rows:
-                by_subject[subject.name] = PerformanceSummary.from_rows(
-                    subject_rows
-                ).taxa_acerto
+        for subject in sorted({row["Área"] for row in exam_rows if row["Área"]}):
+            by_subject[subject] = PerformanceSummary.from_rows(
+                row for row in exam_rows if row["Área"] == subject
+            ).taxa_acerto
         points.append(
             TrendPoint(
                 exam_id=exam.id,
-                exam_name=exam.name,
-                applied_on=exam.applied_on,
-                sequence=exam.sequence,
-                summary=summary,
+                exam_name=exam.nome,
+                applied_on=exam.data_aplicacao,
+                summary=PerformanceSummary.from_rows(exam_rows),
                 by_subject=by_subject,
             )
         )

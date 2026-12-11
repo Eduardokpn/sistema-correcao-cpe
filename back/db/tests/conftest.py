@@ -1,7 +1,8 @@
 """Shared fixtures for the data-package tests.
 
-Every test runs against a throwaway in-memory SQLite database so nothing touches
-the developer's real cpe_omr.db and tests stay isolated from one another.
+Every test runs against a throwaway in-memory SQLite database built from the
+mappings (the atenadados schema translated away), so nothing touches a real
+database and tests stay isolated from one another.
 """
 import pytest
 from sqlalchemy.orm import Session, sessionmaker

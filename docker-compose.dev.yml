@@ -2,7 +2,11 @@
 # so edits show up without a rebuild.
 #
 #   docker network create cpe-proxy   # once; the base file expects it to exist
+#   (cd ../corujao && docker compose up -d)   # the database, on cpe-proxy
 #   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+#
+# Start the corujao with its plain compose.yaml: its compose.local.yaml takes
+# the database off the cpe-proxy network, and this API would not reach it.
 services:
   api:
     # Published only in development; the production stack keeps the API private
@@ -12,8 +16,3 @@ services:
       - ./back:/app
     command: ["uvicorn", "api.app:app", "--host", "0.0.0.0", "--port", "8001", "--reload"]
 
-  dashboard:
-    ports:
-      - "8501:8501"
-    volumes:
-      - ./front:/app

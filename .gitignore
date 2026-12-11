@@ -15,3 +15,6 @@ __pycache__/
 # Sistema operacional
 .DS_Store
 Thumbs.db
+
+# Segredos do docker compose (senha do banco); o modelo é o .env.example
+.env

@@ -1,49 +1,45 @@
 """Data-access package for the CPE OMR system.
 
-Holds the SQLAlchemy models, the engine/session factory and the repository layer
-that both the FastAPI service and CLI scripts import. Kept free of any OMR or web
-concern so it stays a plain, reusable persistence library.
+Holds the SQLAlchemy mappings of the atenadados tables (the corujao's
+database), the engine/session factory and the repository layer the FastAPI
+service imports. Kept free of any OMR or web concern.
 """
 from db.database import (
+    DATABASE_URL_ENV,
     get_engine,
     get_session,
-    session_scope,
     init_db,
-    DATABASE_URL_ENV,
-    DEFAULT_SQLITE_PATH,
+    session_scope,
 )
 from db.models import (
+    STATUS_ACERTO,
+    STATUS_EM_BRANCO,
+    STATUS_ERRO,
+    Aluno,
+    Avaliacao,
     Base,
-    Class,
-    Student,
-    Exam,
-    Subject,
-    Subtopic,
-    Question,
-    Sheet,
-    Answer,
-    VERDICT_CORRECT,
-    VERDICT_INCORRECT,
-    VERDICT_UNMARKED,
+    Matricula,
+    Questao,
+    Resposta,
+    Resultado,
+    Usuario,
 )
 
 __all__ = [
+    "DATABASE_URL_ENV",
     "get_engine",
     "get_session",
-    "session_scope",
     "init_db",
-    "DATABASE_URL_ENV",
-    "DEFAULT_SQLITE_PATH",
+    "session_scope",
+    "STATUS_ACERTO",
+    "STATUS_EM_BRANCO",
+    "STATUS_ERRO",
+    "Aluno",
+    "Avaliacao",
     "Base",
-    "Class",
-    "Student",
-    "Exam",
-    "Subject",
-    "Subtopic",
-    "Question",
-    "Sheet",
-    "Answer",
-    "VERDICT_CORRECT",
-    "VERDICT_INCORRECT",
-    "VERDICT_UNMARKED",
+    "Matricula",
+    "Questao",
+    "Resposta",
+    "Resultado",
+    "Usuario",
 ]

@@ -1,45 +1,69 @@
-"""Engine and session management for the data package.
+"""Connection to the atenadados database (the corujao's PostgreSQL).
 
-The connection string comes from the CPE_DATABASE_URL environment variable and
-defaults to a local SQLite file next to the back/ package. Because everything
-goes through SQLAlchemy, moving to PostgreSQL is just a matter of pointing that
-variable at a postgresql:// URL - no code change here or in the models.
+Configured the same way as the corujao (corujao/src/config/db.ts), with the
+application user, never the admin:
+
+    DB_HOST          database host (in Docker: "atenadados", on the cpe-proxy network)
+    DB_PORT          port (default 5432)
+    DB_NAME          database name
+    DB_APP_USER      application user (atenadados_app)
+    DB_APP_PASSWORD  its password
+
+CPE_DATABASE_URL, when set, overrides all of them with a full SQLAlchemy URL.
+The tests use it for an in-memory SQLite, where the `atenadados` schema does
+not exist and is translated away.
 """
 from __future__ import annotations
 
 import os
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Iterator, Optional
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import URL, create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from db.models import Base
+from db.models import SCHEMA, Base
 
 DATABASE_URL_ENV = "CPE_DATABASE_URL"
-# Stored at back/cpe_omr.db by default
-DEFAULT_SQLITE_PATH = Path(__file__).resolve().parent.parent / "cpe_omr.db"
+REQUIRED_VARIABLES = ("DB_HOST", "DB_NAME", "DB_APP_USER", "DB_APP_PASSWORD")
 
 _engine: Optional[Engine] = None
 _SessionFactory: Optional[sessionmaker] = None
 
 
-def database_url() -> str:
-    """Resolve the connection string from the environment or the SQLite default."""
+class DatabaseConfigError(RuntimeError):
+    """The database variables are missing."""
+
+
+def database_url() -> URL | str:
+    """The connection URL: CPE_DATABASE_URL, or one built from the DB_* variables."""
     configured = os.environ.get(DATABASE_URL_ENV)
     if configured:
         return configured
-    return f"sqlite:///{DEFAULT_SQLITE_PATH}"
+
+    missing = [name for name in REQUIRED_VARIABLES if not os.environ.get(name)]
+    if missing:
+        raise DatabaseConfigError(
+            "Variáveis de ambiente do banco ausentes: " + ", ".join(missing)
+        )
+    # URL.create escapes the password, whatever characters it has
+    return URL.create(
+        "postgresql+psycopg",
+        username=os.environ["DB_APP_USER"],
+        password=os.environ["DB_APP_PASSWORD"],
+        host=os.environ["DB_HOST"],
+        port=int(os.environ.get("DB_PORT") or 5432),
+        database=os.environ["DB_NAME"],
+    )
 
 
-def _is_sqlite(url: str) -> bool:
-    return url.startswith("sqlite")
+def _is_sqlite(url: URL | str) -> bool:
+    return str(url).startswith("sqlite")
 
 
-def get_engine(url: Optional[str] = None, echo: bool = False) -> Engine:
+def get_engine(url: URL | str | None = None, echo: bool = False) -> Engine:
     """Return the process-wide engine, creating it on first use.
 
     Passing an explicit url (e.g. an in-memory SQLite URL in tests) builds a
@@ -48,8 +72,7 @@ def get_engine(url: Optional[str] = None, echo: bool = False) -> Engine:
     global _engine, _SessionFactory
 
     if url is not None:
-        engine = _build_engine(url, echo=echo)
-        return engine
+        return _build_engine(url, echo=echo)
 
     if _engine is None:
         _engine = _build_engine(database_url(), echo=echo)
@@ -57,36 +80,32 @@ def get_engine(url: Optional[str] = None, echo: bool = False) -> Engine:
     return _engine
 
 
-def _build_engine(url: str, echo: bool = False) -> Engine:
-    connect_args = {}
-    engine_kwargs = {}
-    if _is_sqlite(url):
-        # Allow use across threads (Streamlit / FastAPI workers) for SQLite
-        connect_args["check_same_thread"] = False
-        if ":memory:" in url or url == "sqlite://":
-            # A private in-memory DB lives only as long as its connection; share
-            # one connection across sessions so the schema created up front
-            # stays visible to every session (used by tests).
-            engine_kwargs["poolclass"] = StaticPool
+def _build_engine(url: URL | str, echo: bool = False) -> Engine:
+    if not _is_sqlite(url):
+        # pool_pre_ping: the database restarts on its own schedule (it is the
+        # corujao's), so check a pooled connection before handing it out
+        return create_engine(url, echo=echo, pool_pre_ping=True)
 
+    engine_kwargs = {}
+    if ":memory:" in str(url) or str(url) == "sqlite://":
+        # A private in-memory DB lives only as long as its connection; share
+        # one connection across sessions so the schema stays visible to all
+        engine_kwargs["poolclass"] = StaticPool
     engine = create_engine(
         url,
         echo=echo,
-        future=True,
-        connect_args=connect_args,
+        connect_args={"check_same_thread": False},
         **engine_kwargs,
     )
 
-    if _is_sqlite(url):
-        # SQLite ignores foreign keys unless asked; turn them on so the
-        # ON DELETE rules in the models actually apply.
-        @event.listens_for(engine, "connect")
-        def _enable_sqlite_fk(dbapi_connection, _record):  # pragma: no cover - trivial
-            cursor = dbapi_connection.cursor()
-            cursor.execute("PRAGMA foreign_keys=ON")
-            cursor.close()
+    @event.listens_for(engine, "connect")
+    def _enable_sqlite_fk(dbapi_connection, _record):  # pragma: no cover - trivial
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
 
-    return engine
+    # SQLite has no schemas: atenadados.<table> becomes plain <table>
+    return engine.execution_options(schema_translate_map={SCHEMA: None})
 
 
 def get_session_factory() -> sessionmaker:
@@ -125,10 +144,10 @@ def session_scope(session: Optional[Session] = None) -> Iterator[Session]:
 
 
 def init_db(engine: Optional[Engine] = None) -> None:
-    """Create all tables. Convenience for tests and first-run bootstrapping.
+    """Create the mapped tables. Only for tests and throwaway databases.
 
-    Production schema changes should go through Alembic migrations; this mirrors
-    the same metadata so an empty database can be stood up directly.
+    In production the tables are the corujao's (docker/postgres/002-schema.sql)
+    and the app user is not allowed to create them.
     """
     Base.metadata.create_all(engine or get_engine())
 

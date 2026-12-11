@@ -1,24 +1,24 @@
-"""Repository layer: persistence and reads for the CPE OMR data.
+"""Repository layer: persistence and reads over the atenadados tables.
 
 Split by what the code does, and re-exported here so callers keep writing
 `from db import repositories as repo` / `from db.repositories import ...`:
 
-- writes.py:  get-or-create helpers, persist_graded_sheet, update_answer_key,
-              delete_exam
+- alunos.py:  finding a sheet's student by RA or name, and their turno
+- writes.py:  persist_graded_sheet, update_answer_key, delete_exam
 - queries.py: the long-format rows the dashboard consumes, list/get lookups
-- stats.py:   performance summaries and the class trend over time
+- stats.py:   performance summaries and the turno trend over time
 
 Every function accepts a Session, so callers control the transaction.
 """
+from db.repositories.alunos import AlunoIndex, AlunoMatch, normalize_name, turno_label, turno_on
 from db.repositories.queries import (
     ACERTO,
     ERRO,
     LONG_FORMAT_COLUMNS,
     NAO_RESPONDEU,
     NOT_INFORMED,
-    VERDICT_TO_RESULTADO,
+    STATUS_TO_RESULTADO,
     get_exam,
-    get_student,
     list_classes,
     list_exams,
     list_questions,
@@ -41,25 +41,25 @@ from db.repositories.writes import (
     AnswerKeyUpdate,
     SheetInput,
     delete_exam,
-    get_or_create_class,
+    find_exam,
     get_or_create_exam,
-    get_or_create_question,
-    get_or_create_student,
-    get_or_create_subject,
-    get_or_create_subtopic,
     persist_graded_sheet,
     update_answer_key,
 )
 
 __all__ = [
+    "AlunoIndex",
+    "AlunoMatch",
+    "normalize_name",
+    "turno_label",
+    "turno_on",
     "ACERTO",
     "ERRO",
     "LONG_FORMAT_COLUMNS",
     "NAO_RESPONDEU",
     "NOT_INFORMED",
-    "VERDICT_TO_RESULTADO",
+    "STATUS_TO_RESULTADO",
     "get_exam",
-    "get_student",
     "list_classes",
     "list_exams",
     "list_questions",
@@ -78,12 +78,8 @@ __all__ = [
     "AnswerKeyUpdate",
     "SheetInput",
     "delete_exam",
-    "get_or_create_class",
+    "find_exam",
     "get_or_create_exam",
-    "get_or_create_question",
-    "get_or_create_student",
-    "get_or_create_subject",
-    "get_or_create_subtopic",
     "persist_graded_sheet",
     "update_answer_key",
 ]

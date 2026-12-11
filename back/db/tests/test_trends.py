@@ -1,91 +1,56 @@
-"""Longitudinal trend tests: a class across two exams over time.
-
-Asserts class_improvement_over_time returns points ordered by the exam's time
-axis, with overall accuracy and a per-subject breakdown - the data behind the
-'is the class improving?' question.
-"""
+"""Longitudinal trend tests: a turno across two exams over time."""
 from datetime import date
 
+from db.models import STATUS_ACERTO, STATUS_ERRO
 from db.repositories import (
     AnswerInput,
     SheetInput,
     class_improvement_over_time,
     persist_graded_sheet,
 )
-from db.models import VERDICT_CORRECT, VERDICT_INCORRECT
+from db.tests.factories import make_aluno
 
 
-def _sheet(student, exam, seq, applied, v1, v2):
+def _sheet(aluno, exam, applied, s1, s2):
     """Two-question sheet: q1 Matemática, q2 Português."""
     return SheetInput(
-        student_name=student,
+        aluno=aluno,
         exam_name=exam,
-        class_name="3A",
-        turno="vespertino",
         exam_applied_on=applied,
-        exam_sequence=seq,
         answers=[
-            AnswerInput(1, "E", v1, correct_answer="E", subject="Matemática", subtopic="Álgebra"),
-            AnswerInput(2, "B", v2, correct_answer="B", subject="Português", subtopic="Gramática"),
+            AnswerInput(1, "E", s1, correct_answer="E", subject="Matemática"),
+            AnswerInput(2, "B", s2, correct_answer="B", subject="Português"),
         ],
     )
 
 
-def test_trend_ordered_over_two_exams(session):
-    # Simulado 1: both wrong.  Simulado 2: both correct -> class improved.
-    persist_graded_sheet(
-        session, _sheet("Aluno A", "Simulado 1", 1, date(2026, 3, 1), VERDICT_INCORRECT, VERDICT_INCORRECT)
-    )
-    persist_graded_sheet(
-        session, _sheet("Aluno A", "Simulado 2", 2, date(2026, 5, 1), VERDICT_CORRECT, VERDICT_CORRECT)
-    )
+def test_trend_ordered_by_application_date(session):
+    aluno = make_aluno(session, "Aluno A", "1", turno="Noturno")
+    # Created out of order: the trend follows data_aplicacao
+    persist_graded_sheet(session, _sheet(aluno, "Simulado 2", date(2026, 5, 1), STATUS_ACERTO, STATUS_ACERTO))
+    persist_graded_sheet(session, _sheet(aluno, "Simulado 1", date(2026, 3, 1), STATUS_ERRO, STATUS_ERRO))
     session.commit()
 
-    from db.models import Class
-
-    class_id = session.query(Class).filter_by(name="3A").one().id
-    points = class_improvement_over_time(session, class_id)
-
-    assert len(points) == 2
-    # Ordered by sequence
+    points = class_improvement_over_time(session, "Noturno")
     assert [p.exam_name for p in points] == ["Simulado 1", "Simulado 2"]
-    # Overall accuracy rose from 0% to 100%
     assert points[0].summary.taxa_acerto == 0.0
     assert points[1].summary.taxa_acerto == 100.0
 
 
 def test_trend_has_per_subject_breakdown(session):
-    # Simulado 1: Matemática right, Português wrong (50% overall, per-subject split)
-    persist_graded_sheet(
-        session, _sheet("Aluno A", "Simulado 1", 1, date(2026, 3, 1), VERDICT_CORRECT, VERDICT_INCORRECT)
-    )
+    aluno = make_aluno(session, "Aluno A", "1", turno="Noturno")
+    persist_graded_sheet(session, _sheet(aluno, "Simulado 1", date(2026, 3, 1), STATUS_ACERTO, STATUS_ERRO))
     session.commit()
 
-    from db.models import Class
-
-    class_id = session.query(Class).filter_by(name="3A").one().id
-    points = class_improvement_over_time(session, class_id)
-
-    assert len(points) == 1
-    by_subject = points[0].by_subject
-    assert by_subject["Matemática"] == 100.0
-    assert by_subject["Português"] == 0.0
+    (point,) = class_improvement_over_time(session, "noturno")
+    assert point.by_subject == {"Matemática": 100.0, "Português": 0.0}
 
 
-def test_trend_skips_exams_class_did_not_sit(session):
-    # Class 3A sits Simulado 1 only; Simulado 2 exists but for another class
-    persist_graded_sheet(
-        session, _sheet("Aluno A", "Simulado 1", 1, date(2026, 3, 1), VERDICT_CORRECT, VERDICT_CORRECT)
-    )
-    other = _sheet("Aluno Z", "Simulado 2", 2, date(2026, 5, 1), VERDICT_CORRECT, VERDICT_CORRECT)
-    other.class_name = "OtherClass"
-    persist_graded_sheet(session, other)
+def test_trend_skips_exams_the_turno_did_not_sit(session):
+    noturno = make_aluno(session, "Aluno A", "1", turno="Noturno")
+    vespertino = make_aluno(session, "Aluno Z", "2", turno="Vespertino")
+    persist_graded_sheet(session, _sheet(noturno, "Simulado 1", date(2026, 3, 1), STATUS_ACERTO, STATUS_ACERTO))
+    persist_graded_sheet(session, _sheet(vespertino, "Simulado 2", date(2026, 5, 1), STATUS_ACERTO, STATUS_ACERTO))
     session.commit()
 
-    from db.models import Class
-
-    class_id = session.query(Class).filter_by(name="3A").one().id
-    points = class_improvement_over_time(session, class_id)
-
-    # Only the exam 3A actually sat shows up
-    assert [p.exam_name for p in points] == ["Simulado 1"]
+    assert [p.exam_name for p in class_improvement_over_time(session, "Noturno")] == ["Simulado 1"]

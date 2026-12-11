@@ -13,7 +13,8 @@ openpyxl>=3.1.0
 rich>=13.4.2
 screeninfo>=0.8.1
 sqlalchemy>=2.0.0
-alembic>=1.13.0
+# PostgreSQL driver: the data lives in the corujao's atenadados database
+psycopg[binary]>=3.1
 # Pin the FastAPI/Starlette/uvicorn stack to a mutually compatible range.
 # starlette >= 0.42 pulls in the httpx2-only TestClient, which breaks the API
 # tests, so cap it below that.

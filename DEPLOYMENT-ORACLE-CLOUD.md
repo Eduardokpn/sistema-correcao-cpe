@@ -2,6 +2,15 @@
 
 Guia passo a passo para hospedar o sistema de correção de provas em uma instância gratuita da Oracle Cloud.
 
+> A interface agora é a aba **Correção de Provas** da carteirinha_virtual
+> (hospedada na Vercel); o antigo front Streamlit foi removido. Este guia sobe só
+> a API, que precisa liberar a origem da carteirinha em `CPE_CORS_ORIGINS`.
+>
+> Os dados ficam no PostgreSQL do corujao (schema `atenadados`); este projeto
+> não tem mais banco próprio. O banco precisa aceitar conexões da API: na mesma
+> máquina, publique a porta do serviço `atenadados` só para ela
+> (`127.0.0.1:5432:5432` no compose do corujao).
+
 ## Pré-requisitos
 
 - Conta Oracle Cloud (gratuita no nível Always Free)
@@ -37,14 +46,7 @@ Após criar a instância:
 1. Na página da instância, clique no nome do **VCN**
 2. Acesse **Security Lists** → clique na security list padrão (ex.: `default security list for VCN`)
 3. Edite as **Inbound Rules** adicionando:
-   - **Rule 1** (Dashboard Streamlit):
-     - Source: `0.0.0.0/0`
-     - Source Type: `CIDR`
-     - IP Protocol: `TCP`
-     - Source port range: (deixe em branco)
-     - Destination port range: `8501` (Streamlit)
-     - Description: `Streamlit Dashboard`
-   - **Rule 2** (API FastAPI):
+   - **Rule 1** (API FastAPI):
      - Source: `0.0.0.0/0`
      - Source Type: `CIDR`
      - IP Protocol: `TCP`
@@ -107,20 +109,8 @@ source .venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements.txt -r requirements-dev.txt
 deactivate
-
-# Frontend (venv SEPARADO - back e front não compartilham ambiente)
-cd ../front
-python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt -r requirements-dev.txt
-deactivate
 cd ..
 ```
-
-> O backend e o frontend têm **venvs separados** (`back/.venv` e `front/.venv`)
-> porque pedem versões incompatíveis de `starlette`. Os dois serviços systemd
-> apontam para o venv correspondente, então ambos precisam existir.
 
 **Importante para Oracle Cloud ARM64/AMD64:**
 - `requirements.txt` usa `opencv-python-headless`, que tem *wheels* prontos tanto
@@ -129,18 +119,21 @@ cd ..
 - Se o `pip` tentar compilar OpenCV do zero numa instância ARM64 (raro com o
   headless), confira se `gcc`, `cmake` e `python3-devel` estão instalados (passo 4).
 
-### 6. Criar o banco de dados e rodar migrações
+### 6. Conferir o acesso ao banco do corujao
 
-Ainda dentro de `back/` com o venv ativado:
+Ainda dentro de `back/` com o venv ativado, use o banco e o usuário da aplicação
+do `.env` do corujao:
 
 ```bash
 cd ~/sistema-correcao-cpe/back
 source .venv/bin/activate
 
-# O padrão usa SQLite em back/cpe_omr.db (criado automaticamente pela migração).
-# Rode a partir de back/ para o arquivo cair no lugar certo.
-alembic upgrade head
+export DB_HOST=127.0.0.1 DB_PORT=5432 DB_NAME=db
+export DB_APP_USER=atenadados_app DB_APP_PASSWORD='senha-do-corujao'
+python -m db.check   # "Banco ok" = conexão e tabelas certas
 ```
+
+As tabelas são do corujao; aqui não há migrações.
 
 ### 7. Configurar variáveis de ambiente (opcional, mas recomendado)
 
@@ -149,9 +142,14 @@ Crie um arquivo `.env` na raiz do `back/`:
 ```bash
 cd back
 cat > .env <<EOF
-CPE_DATABASE_URL=sqlite:///cpe_omr.db
+DB_HOST=127.0.0.1
+DB_PORT=5432
+DB_NAME=db
+DB_APP_USER=atenadados_app
+DB_APP_PASSWORD=senha-do-corujao
 CPE_API_HOST=0.0.0.0
 CPE_API_PORT=8001
+CPE_CORS_ORIGINS=https://URL-DA-CARTEIRINHA.vercel.app
 EOF
 ```
 
@@ -168,9 +166,7 @@ EOF
 > ```bash
 > sudo dnf install -y policycoreutils-python-utils   # fornece o `semanage`
 > sudo semanage fcontext -a -t bin_t "/home/opc/sistema-correcao-cpe/back/.venv/bin(/.*)?"
-> sudo semanage fcontext -a -t bin_t "/home/opc/sistema-correcao-cpe/front/.venv/bin(/.*)?"
 > sudo restorecon -Rv /home/opc/sistema-correcao-cpe/back/.venv/bin
-> sudo restorecon -Rv /home/opc/sistema-correcao-cpe/front/.venv/bin
 > ```
 >
 > **Opção B — mover o projeto para `/opt`** (fora do home, sem a restrição):
@@ -178,7 +174,7 @@ EOF
 > ```bash
 > sudo mv /home/opc/sistema-correcao-cpe /opt/sistema-correcao-cpe
 > sudo chown -R opc:opc /opt/sistema-correcao-cpe
-> # recrie os venvs (os caminhos mudaram) e ajuste os caminhos nos units abaixo
+> # recrie o venv (os caminhos mudaram) e ajuste os caminhos nos units abaixo
 > ```
 >
 > Os exemplos abaixo usam `/home/opc/...`. Se escolher a Opção B, troque por
@@ -199,9 +195,14 @@ User=opc
 Group=opc
 WorkingDirectory=/home/opc/sistema-correcao-cpe/back
 Environment="PATH=/home/opc/sistema-correcao-cpe/back/.venv/bin"
-Environment="CPE_DATABASE_URL=sqlite:///cpe_omr.db"
+Environment="DB_HOST=127.0.0.1"
+Environment="DB_PORT=5432"
+Environment="DB_NAME=db"
+Environment="DB_APP_USER=atenadados_app"
+Environment="DB_APP_PASSWORD=senha-do-corujao"
 Environment="CPE_API_HOST=0.0.0.0"
 Environment="CPE_API_PORT=8001"
+Environment="CPE_CORS_ORIGINS=https://URL-DA-CARTEIRINHA.vercel.app"
 ExecStart=/home/opc/sistema-correcao-cpe/back/.venv/bin/python -m uvicorn api.app:app --host 0.0.0.0 --port 8001
 Restart=always
 RestartSec=5
@@ -218,41 +219,6 @@ sudo systemctl daemon-reload
 sudo systemctl enable cpe-api
 sudo systemctl start cpe-api
 sudo systemctl status cpe-api  # confirme que está "active (running)"
-```
-
-### 9. Criar serviço do frontend (Streamlit)
-
-Crie o arquivo `/etc/systemd/system/cpe-dashboard.service`:
-
-```bash
-sudo tee /etc/systemd/system/cpe-dashboard.service > /dev/null <<'EOF'
-[Unit]
-Description=CPE OMR Dashboard (Streamlit frontend)
-After=network.target cpe-api.service
-Wants=cpe-api.service
-
-[Service]
-User=opc
-Group=opc
-WorkingDirectory=/home/opc/sistema-correcao-cpe/front
-Environment="PATH=/home/opc/sistema-correcao-cpe/front/.venv/bin"
-Environment="CPE_API_URL=http://localhost:8001"
-ExecStart=/home/opc/sistema-correcao-cpe/front/.venv/bin/streamlit run app.py --server.port 8501 --server.headless true --server.enableCORS false
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-```
-
-Recarregar e iniciar:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable cpe-dashboard
-sudo systemctl start cpe-dashboard
-sudo systemctl status cpe-dashboard
 ```
 
 ## Parte 4: Configurar Proxy Inverso (Nginx) + SSL (opcional, mas recomendado)
@@ -275,10 +241,6 @@ upstream cpe_api {
     server 127.0.0.1:8001;
 }
 
-upstream cpe_dashboard {
-    server 127.0.0.1:8501;
-}
-
 server {
     listen 80;
     server_name 140.238.186.202;  # troque pelo seu IP público ou domínio
@@ -293,29 +255,13 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
-
-    # Streamlit Dashboard na raiz (/)
-    location / {
-        proxy_pass http://cpe_dashboard;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        # WebSockets (o Streamlit depende disso para atualizar a tela)
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_read_timeout 86400;
-    }
 }
 EOF
 ```
 
-> Com esta configuração, o **frontend** (Streamlit) atende na raiz `/` e a
-> **API** em `/api/`. O frontend fala com a API internamente por
-> `http://localhost:8001` (variável `CPE_API_URL` no serviço), então não depende
-> do caminho `/api/` — este é só para você inspecionar a API pelo navegador.
+> Com esta configuração, a **API** atende em `/api/`. É essa URL
+> (`http://SEU_DOMINIO/api`, de preferência com HTTPS) que vai em
+> `VITE_CORRECAO_API_URL` na carteirinha_virtual.
 
 Testar configuração e reiniciar:
 
@@ -352,32 +298,32 @@ sudo firewall-cmd --reload
 
 ### 13. Abrir no navegador
 
-- **Dashboard**: `http://IP_PÚBLICO_DA_INSTÂNCIA/` (Streamlit, na raiz)
 - **API (Swagger UI)**: `http://IP_PÚBLICO_DA_INSTÂNCIA/api/docs`
 - **Health check**: `http://IP_PÚBLICO_DA_INSTÂNCIA/api/health`
 
 ### 14. Fazer o primeiro upload de prova
 
-1. Acesse a aba **Correção**
+1. Na carteirinha_virtual, entre com um usuário `admin` ou `admin_ped` e abra
+   a aba **Correção de Provas** → **Correção**
 2. Envie o gabarito (`back/samples/demo-test/gabarito.csv`) e/ou as imagens das provas
 3. Clique em **Corrigir provas**
 4. Acesse a aba **Dashboard** para ver os resultados
 
 ### 15. Testar com os samples já criados
 
-Para carregar o sample "Demo 1" sem enviar imagens:
+Para carregar o sample "Demo 1" sem enviar imagens, ligue cada folha a um aluno
+já cadastrado no corujao pelo RA (ou nome completo):
 
 ```bash
 # No terminal da instância
 curl -X POST http://localhost:8001/gradings/results-csv \
   -F "results_csv=@samples/demo-test/ResultsByQuestion.csv" \
   -F "exam_name=Demo 1" \
-  -F "sequence=1" \
   -F "applied_on=2026-10-02" \
-  -F 'student_names={"aluno1.png":"Ana Silva","aluno2.png":"Bruno Lima","aluno3.png":"Carla Oliveira"}' \
-  -F 'student_classes={"aluno1.png":"3A","aluno2.png":"3A","aluno3.png":"3A"}' \
-  -F 'class_turnos={"3A":"vespertino"}'
+  -F 'students={"aluno1.png":"RA-DO-ALUNO-1","aluno2.png":"RA-DO-ALUNO-2","aluno3.png":"RA-DO-ALUNO-3"}'
 ```
+
+Folhas cujo aluno não existe voltam em `warnings` e não são salvas.
 
 ## Parte 6: Manutenção
 
@@ -387,9 +333,6 @@ curl -X POST http://localhost:8001/gradings/results-csv \
 # Backend
 sudo journalctl -u cpe-api -f
 
-# Dashboard
-sudo journalctl -u cpe-dashboard -f
-
 # Nginx
 sudo journalctl -u nginx -f
 ```
@@ -397,7 +340,7 @@ sudo journalctl -u nginx -f
 ### Reiniciar serviços
 
 ```bash
-sudo systemctl restart cpe-api cpe-dashboard
+sudo systemctl restart cpe-api
 ```
 
 ### Atualizar o código
@@ -407,20 +350,15 @@ cd /home/opc/sistema-correcao-cpe
 git pull
 # Se houver mudanças nas dependências:
 cd back && source .venv/bin/activate && pip install -r requirements.txt -r requirements-dev.txt
-cd ../front && source .venv/bin/activate && pip install -r requirements.txt
 # Reiniciar os serviços
-sudo systemctl restart cpe-api cpe-dashboard
+sudo systemctl restart cpe-api
 ```
 
 ### Backup do banco de dados
 
-O SQLite fica em `back/cpe_omr.db`. Copie para segurança:
-
-```bash
-cp /home/opc/sistema-correcao-cpe/back/cpe_omr.db /home/opc/backup-cpe.db
-```
-
-Para usar PostgreSQL (recomendado para produção), substitua `CPE_DATABASE_URL` por uma URL do Oracle Autonomous Database ou PostgreSQL.
+Os dados da correção estão no banco do corujao: o backup dele cobre tudo. Os
+arquivos de cada correção (planilha bruta e folhas marcadas) ficam em
+`back/outputs/gradings/` (ou em `CPE_ARTIFACTS_DIR`).
 
 ## Troubleshooting
 
@@ -429,7 +367,6 @@ Para usar PostgreSQL (recomendado para produção), substitua `CPE_DATABASE_URL`
 ```bash
 # Verificar erros
 sudo journalctl -u cpe-api -n 50
-sudo journalctl -u cpe-dashboard -n 50
 
 # Verificar permissões
 ls -la /home/opc/sistema-correcao-cpe
@@ -461,10 +398,8 @@ da Parte 3):
 ```bash
 sudo dnf install -y policycoreutils-python-utils
 sudo semanage fcontext -a -t bin_t "/home/opc/sistema-correcao-cpe/back/.venv/bin(/.*)?"
-sudo semanage fcontext -a -t bin_t "/home/opc/sistema-correcao-cpe/front/.venv/bin(/.*)?"
 sudo restorecon -Rv /home/opc/sistema-correcao-cpe/back/.venv/bin
-sudo restorecon -Rv /home/opc/sistema-correcao-cpe/front/.venv/bin
-sudo systemctl restart cpe-api cpe-dashboard
+sudo systemctl restart cpe-api
 ```
 
 ### 502 Bad Gateway (Nginx responde, backend não)
@@ -482,16 +417,14 @@ sudo setsebool -P httpd_can_network_connect 1
 sudo systemctl restart nginx
 ```
 
-### Porta 8001/8501 não responde
+### Porta 8001 não responde
 
 ```bash
 # Verificar se o serviço está rodando
 sudo systemctl status cpe-api
-sudo systemctl status cpe-dashboard
 
 # Verificar se a porta está aberta
 sudo ss -tlnp | grep ':8001'
-sudo ss -tlnp | grep ':8501'
 ```
 
 ### Error: Cannot import name 'ServerProtocol' from 'websockets'

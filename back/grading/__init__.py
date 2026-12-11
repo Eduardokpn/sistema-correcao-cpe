@@ -5,8 +5,8 @@ output into the long-format contract and into database rows. Split into:
 
 - results.py: parse ResultsByQuestion.csv (verdicts, scores, meta columns) - the
   logic ported out of the old webapp/pipeline.py so it is reusable off the UI.
-- ingest.py: turn a parsed results sheet + student/exam metadata into
-  db.repositories writes.
+- ingest.py: match each sheet to a student in `alunos` and turn the parsed
+  results sheet into db.repositories writes.
 - sheets.py: the CPE answer-sheet templates (folha-cpe/) per exam size.
 - pipeline.py: runs the engine on uploaded files in a temporary folder.
 - bridge.py: what the API calls - picks the template, runs the pipeline and
@@ -28,9 +28,11 @@ from grading.results import (
     student_name_from_file,
 )
 from grading.ingest import (
+    IngestOutcome,
     SheetMetadata,
     ingest_results_by_question,
     ingest_results_csv,
+    sheet_identifier,
 )
 
 # NOTE: grading.pipeline (run_correction, CorrectionResult, ...) is intentionally
@@ -51,7 +53,9 @@ __all__ = [
     "split_scores",
     "student_columns",
     "student_name_from_file",
+    "IngestOutcome",
     "SheetMetadata",
     "ingest_results_by_question",
     "ingest_results_csv",
+    "sheet_identifier",
 ]

@@ -1,15 +1,23 @@
 """Repository tests: persist graded sheets and read them back as long format.
 
-The long-format shape asserted here is the contract the dashboard charts consume
-(Nome do Aluno, Turma, Área, Subárea, Número da questão, Questão, Resposta do
-aluno, Resultado with Acerto/Erro/Não Respondeu), so these tests pin the shape
-that Task 5's charts depend on.
+The long-format shape asserted here is the contract the dashboard charts
+consume (Nome do Aluno, Turma, Área, Número da questão, Questão, Resposta do
+aluno, Resultado with Acerto/Erro/Não Respondeu).
 """
 from datetime import date
 
 import pandas as pd
 
-from db.models import VERDICT_CORRECT, VERDICT_INCORRECT, VERDICT_UNMARKED, Answer, Question
+from db.models import (
+    STATUS_ACERTO,
+    STATUS_EM_BRANCO,
+    STATUS_ERRO,
+    Aluno,
+    Avaliacao,
+    Questao,
+    Resposta,
+    Resultado,
+)
 from db.repositories import (
     ACERTO,
     ERRO,
@@ -17,111 +25,110 @@ from db.repositories import (
     NAO_RESPONDEU,
     AnswerInput,
     SheetInput,
+    delete_exam,
     long_format_dataframe,
     long_format_rows,
     persist_graded_sheet,
 )
+from db.tests.factories import make_aluno
 
 
-def _sheet_input(student_name, marked_first, verdict_first):
+def _sheet_input(aluno, marked_first, status_first, score=None):
     """One two-question sheet for a Matemática/Português simulado."""
     return SheetInput(
-        student_name=student_name,
+        aluno=aluno,
         exam_name="Simulado 1",
-        class_name="3º Ano A",
-        turno="vespertino",
-        score=1.0,
-        source_image=f"{student_name}.png",
+        score=score,
         exam_applied_on=date(2026, 3, 1),
-        exam_sequence=1,
         answers=[
-            AnswerInput(
-                number=1,
-                marked_answer=marked_first,
-                verdict=verdict_first,
-                correct_answer="E",
-                subject="Matemática",
-                subtopic="Álgebra",
-            ),
-            AnswerInput(
-                number=2,
-                marked_answer="-",
-                verdict=VERDICT_UNMARKED,
-                correct_answer="B",
-                subject="Linguagem e Códigos",
-                subtopic="Português",
-            ),
+            AnswerInput(1, marked_first, status_first, correct_answer="E", subject="Matemática"),
+            AnswerInput(2, "-", STATUS_EM_BRANCO, correct_answer="B", subject="Linguagens"),
         ],
     )
 
 
-def test_persist_creates_full_graph(session):
-    persist_graded_sheet(session, _sheet_input("Aluno A", "E", VERDICT_CORRECT))
+def test_persist_creates_the_rows(session):
+    aluno = make_aluno(session, "Aluno A", "1")
+    resultado = persist_graded_sheet(session, _sheet_input(aluno, "E", STATUS_ACERTO))
     session.commit()
 
-    assert session.query(Answer).count() == 2
-    rows = long_format_rows(session)
-    assert len(rows) == 2
+    assert session.query(Avaliacao).one().tipo == "simulado"
+    assert session.query(Avaliacao).one().quantidade_questoes == 2
+    assert session.query(Questao).count() == 2
+    assert session.query(Resposta).count() == 2
+    assert resultado.status == "corrigido"
+    assert resultado.data_correcao is not None
+    # Without a score from the pipeline, the nota is the number of acertos
+    assert resultado.nota == 1
+    # A blank answer is stored without an alternativa
+    blank = session.query(Resposta).filter_by(status=STATUS_EM_BRANCO).one()
+    assert blank.alternativa is None
 
 
 def test_long_format_matches_chart_contract(session):
-    persist_graded_sheet(session, _sheet_input("Aluno A", "E", VERDICT_CORRECT))
-    persist_graded_sheet(session, _sheet_input("Aluno B", "C", VERDICT_INCORRECT))
+    a = make_aluno(session, "Aluno A", "1", turno="vespertino")
+    b = make_aluno(session, "Aluno B", "2", turno="Noturno")
+    persist_graded_sheet(session, _sheet_input(a, "E", STATUS_ACERTO))
+    persist_graded_sheet(session, _sheet_input(b, "C", STATUS_ERRO))
     session.commit()
 
     frame = long_format_dataframe(session)
-
-    # Every canonical column is present and leads
     assert list(frame.columns)[: len(LONG_FORMAT_COLUMNS)] == LONG_FORMAT_COLUMNS
-
-    # Two students x two questions
     assert len(frame) == 4
 
-    aluno_a = frame[frame["Nome do Aluno"] == "Aluno A"].sort_values(
-        "Número da questão"
-    )
-    # Q1 correct -> Acerto, Q2 unmarked -> Não Respondeu
+    aluno_a = frame[frame["Nome do Aluno"] == "Aluno A"].sort_values("Número da questão")
     assert list(aluno_a["Resultado"]) == [ACERTO, NAO_RESPONDEU]
-    assert list(aluno_a["Área"]) == ["Matemática", "Linguagem e Códigos"]
-    assert list(aluno_a["Subárea"]) == ["Álgebra", "Português"]
-    assert list(aluno_a["Turma"]) == ["3º Ano A", "3º Ano A"]
+    assert list(aluno_a["Área"]) == ["Matemática", "Linguagens"]
+    # Turma is the turno of the enrolment, written the same way for everyone
+    assert list(aluno_a["Turma"]) == ["Vespertino", "Vespertino"]
     assert list(aluno_a["Resposta do aluno"]) == ["E", "-"]
+    assert list(aluno_a["RA"]) == ["1", "1"]
 
-    aluno_b = frame[frame["Nome do Aluno"] == "Aluno B"].sort_values(
-        "Número da questão"
-    )
-    # Q1 incorrect -> Erro
+    aluno_b = frame[frame["Nome do Aluno"] == "Aluno B"].sort_values("Número da questão")
     assert aluno_b.iloc[0]["Resultado"] == ERRO
+    assert aluno_b.iloc[0]["Turma"] == "Noturno"
 
 
-def test_regrade_is_idempotent(session):
-    # Grade once, then re-grade the same student/exam with a different verdict
-    persist_graded_sheet(session, _sheet_input("Aluno A", "E", VERDICT_CORRECT))
+def test_student_without_enrolment_has_no_turma(session):
+    aluno = make_aluno(session, "Aluno A", "1", turno=None)
+    persist_graded_sheet(session, _sheet_input(aluno, "E", STATUS_ACERTO))
     session.commit()
-    persist_graded_sheet(session, _sheet_input("Aluno A", "C", VERDICT_INCORRECT))
+    assert {row["Turma"] for row in long_format_rows(session)} == {"Não informado"}
+
+
+def test_homonyms_get_their_ra(session):
+    persist_graded_sheet(session, _sheet_input(make_aluno(session, "Ana", "1"), "E", STATUS_ACERTO))
+    persist_graded_sheet(session, _sheet_input(make_aluno(session, "Ana", "2"), "E", STATUS_ACERTO))
+    session.commit()
+    assert {row["Nome do Aluno"] for row in long_format_rows(session)} == {"Ana (RA 1)", "Ana (RA 2)"}
+
+
+def test_regrade_replaces_the_answers(session):
+    aluno = make_aluno(session, "Aluno A", "1")
+    persist_graded_sheet(session, _sheet_input(aluno, "E", STATUS_ACERTO, score=1.0))
+    session.commit()
+    persist_graded_sheet(session, _sheet_input(aluno, "C", STATUS_ERRO, score=0.0))
     session.commit()
 
-    # Still one sheet, two answers - not duplicated
-    assert session.query(Answer).count() == 2
-    frame = long_format_dataframe(session)
-    q1 = frame[
-        (frame["Nome do Aluno"] == "Aluno A") & (frame["Número da questão"] == 1)
-    ].iloc[0]
-    assert q1["Resultado"] == ERRO
-    assert q1["Resposta do aluno"] == "C"
+    # Still one result and two answers - not duplicated
+    assert session.query(Resultado).count() == 1
+    assert session.query(Resposta).count() == 2
+    assert session.query(Resultado).one().nota == 0
+    q1 = next(row for row in long_format_rows(session) if row["Número da questão"] == 1)
+    assert (q1["Resultado"], q1["Resposta do aluno"]) == (ERRO, "C")
 
 
 def test_filters_narrow_results(session):
-    persist_graded_sheet(session, _sheet_input("Aluno A", "E", VERDICT_CORRECT))
+    a = make_aluno(session, "Aluno A", "1", turno="Vespertino")
+    b = make_aluno(session, "Aluno B", "2", turno="Noturno")
+    persist_graded_sheet(session, _sheet_input(a, "E", STATUS_ACERTO))
+    persist_graded_sheet(session, _sheet_input(b, "E", STATUS_ACERTO))
     session.commit()
 
-    # Subject filter keeps only Matemática answers
-    from db.models import Subject
-
-    matematica = session.query(Subject).filter_by(name="Matemática").one()
-    rows = long_format_rows(session, subject_id=matematica.id)
-    assert len(rows) == 1
-    assert rows[0]["Área"] == "Matemática"
+    rows = long_format_rows(session, subject="Matemática")
+    assert len(rows) == 2 and {row["Área"] for row in rows} == {"Matemática"}
+    assert {row["Nome do Aluno"] for row in long_format_rows(session, class_id="noturno")} == {"Aluno B"}
+    assert len(long_format_rows(session, student_id=a.id)) == 2
 
 
 def test_empty_dataframe_has_canonical_columns(session):
@@ -132,60 +139,43 @@ def test_empty_dataframe_has_canonical_columns(session):
 
 
 def test_regrading_replaces_the_answer_key(session):
-    persist_graded_sheet(session, _sheet_input("Aluno A", "E", VERDICT_CORRECT))
-    corrected = _sheet_input("Aluno A", "E", VERDICT_INCORRECT)
+    aluno = make_aluno(session, "Aluno A", "1")
+    persist_graded_sheet(session, _sheet_input(aluno, "E", STATUS_ACERTO))
+    corrected = _sheet_input(aluno, "E", STATUS_ERRO)
     corrected.answers[0].correct_answer = "D"
     # A run that carries no key must not wipe the stored one
     corrected.answers[1].correct_answer = None
     persist_graded_sheet(session, corrected)
     session.commit()
 
-    assert session.query(Question).filter_by(number=1).one().correct_answer == "D"
-    assert session.query(Question).filter_by(number=2).one().correct_answer == "B"
-
-
-def test_student_without_class_is_reused_when_the_class_arrives(session):
-    from db.models import Student
-    from db.repositories import get_or_create_class, get_or_create_student
-
-    first = get_or_create_student(session, "Ana Lima")
-    turma = get_or_create_class(session, "3A")
-    again = get_or_create_student(session, "Ana Lima", turma)
-
-    assert again.id == first.id
-    assert again.class_id == turma.id
-    # ...and a later upload without the turma finds the same student
-    assert get_or_create_student(session, "Ana Lima").id == first.id
-    assert session.query(Student).count() == 1
-
-
-def test_homonyms_in_different_classes_stay_apart(session):
-    from db.models import Student
-    from db.repositories import get_or_create_class, get_or_create_student
-
-    in_a = get_or_create_student(session, "João Silva", get_or_create_class(session, "3A"))
-    in_b = get_or_create_student(session, "João Silva", get_or_create_class(session, "3B"))
-    assert in_a.id != in_b.id
-
-    # With two candidates a class-less upload cannot pick one: it gets its own
-    alone = get_or_create_student(session, "João Silva")
-    assert alone.id not in (in_a.id, in_b.id)
-    assert session.query(Student).count() == 3
+    assert session.query(Questao).filter_by(numero=1).one().gabarito == "D"
+    assert session.query(Questao).filter_by(numero=2).one().gabarito == "B"
 
 
 def test_delete_exam_keeps_students(session):
-    from db.models import Exam, Sheet, Student
-    from db.repositories import delete_exam
-
-    sheet = persist_graded_sheet(session, _sheet_input("Aluno A", "E", VERDICT_CORRECT))
+    aluno = make_aluno(session, "Aluno A", "1")
+    resultado = persist_graded_sheet(session, _sheet_input(aluno, "E", STATUS_ACERTO))
     session.commit()
 
-    assert delete_exam(session, sheet.exam_id) is True
+    assert delete_exam(session, resultado.id_avaliacao) is True
     session.commit()
 
-    assert session.query(Exam).count() == 0
-    assert session.query(Question).count() == 0
-    assert session.query(Sheet).count() == 0
-    assert session.query(Answer).count() == 0
-    assert session.query(Student).count() == 1
-    assert delete_exam(session, 9999) is False
+    for model in (Avaliacao, Questao, Resultado, Resposta):
+        assert session.query(model).count() == 0, model.__tablename__
+    assert session.query(Aluno).count() == 1
+
+    import uuid
+
+    assert delete_exam(session, uuid.uuid4()) is False
+
+
+def test_classes_are_the_turnos_on_the_exam_dates(session):
+    from db.models import Matricula
+    from db.repositories import list_classes
+
+    # Moved from the vespertino to the noturno after the exam
+    aluno = make_aluno(session, "Aluno A", "1", turno="Vespertino", ingresso=date(2025, 2, 1))
+    session.add(Matricula(aluno=aluno, turno="noturno", data_ingresso=date(2026, 6, 1)))
+    persist_graded_sheet(session, _sheet_input(aluno, "E", STATUS_ACERTO))
+    session.commit()
+    assert list_classes(session) == ["Vespertino"]

@@ -7,22 +7,29 @@ Este guia é a versão Docker do deploy do projeto. Ele mantém a configuração
 Use esta opção quando você quiser:
 
 - evitar `systemd` e `venv` separados em `/home`
-- rodar backend e frontend em containers isolados
+- rodar o backend em container isolado
 - manter o deploy mais previsível e fácil de reiniciar
 - reduzir problemas de SELinux, permissões e dependências do host
 
 ## Visão geral da arquitetura
 
 - `api` → container do backend FastAPI
-- `dashboard` → container do frontend Streamlit
-- `nginx` → container de proxy reverso
-- `sqlite-data` → volume persistente para o banco SQLite
+- banco → o PostgreSQL do corujao (serviço `atenadados`, schema `atenadados`),
+  alcançado pela rede `cpe-proxy`; o corujao precisa estar rodando
+- `grading-files` → volume com os arquivos de cada correção (planilha bruta e
+  folhas marcadas)
+- proxy reverso (Caddy, no repositório `deploy-servidor`) → publica a API em
+  `/cpecorrige/api/` pela rede `cpe-proxy`
+
+A interface é a aba **Correção de Provas** da carteirinha_virtual (hospedada na
+Vercel), que chama a API pelo navegador. Por isso a origem da carteirinha
+precisa estar em `CPE_CORS_ORIGINS` (ver a Parte 5). O antigo front Streamlit
+foi removido.
 
 A estrutura fica assim:
 
-- frontend público na raiz `/`
-- API acessível só pelo dashboard, dentro da rede do Docker (não é publicada)
-- banco em volume Docker persistente
+- API publicada pelo proxy reverso em `https://DOMINIO/cpecorrige/api/`
+- dados no banco do corujao (alunos, simulados, resultados e respostas)
 
 ---
 
@@ -154,22 +161,39 @@ Se o repositório já estiver no ambiente local, pode simplesmente entrar na pas
 
 ## Parte 5: Subir o ambiente com Docker Compose
 
-Na raiz do projeto, execute:
+O banco é o do corujao: suba-o antes (no repositório do corujao,
+`docker compose up -d --build`, sem o `compose.local.yaml`, para ele ficar na
+rede `cpe-proxy`).
+
+Na raiz deste projeto, crie o `.env` a partir do modelo e preencha:
+
+```bash
+cp .env.example .env
+nano .env
+```
+
+- `DB_NAME`, `DB_APP_USER`, `DB_APP_PASSWORD`: **os mesmos valores do `.env`
+  do corujao** (o usuário é o da aplicação, `atenadados_app`, nunca o admin).
+- `CPE_CORS_ORIGINS`: a origem da carteirinha (várias origens separadas por
+  vírgula, sem barra no final), por exemplo `https://URL-DA-CARTEIRINHA.vercel.app`.
+  Sem ela, só `http://localhost:5173` é liberado e a aba Correção de Provas em
+  produção não consegue falar com a API.
+
+O `.env` guarda a senha do banco e não vai para o git.
+
+Depois, execute:
 
 ```bash
 docker compose up -d --build
 ```
 
-Isso vai construir e iniciar:
+Isso vai construir e iniciar o backend FastAPI.
 
-- backend FastAPI
-- dashboard Streamlit
-- Nginx como proxy reverso
-
-O container da API cria ou atualiza o banco sozinho ao iniciar
-(`python -m db.migrate`, o equivalente a `alembic upgrade head`); não é
-preciso rodar migrações à mão. O dashboard só sobe depois que a API responde em
-`/health`.
+Ao iniciar, o container roda `python -m db.check`: espera o banco do corujao
+aceitar conexões e confere se as tabelas existem. Se algo estiver errado (uma
+variável faltando, senha errada, corujao parado), o container para e
+`docker compose logs api` mostra o motivo. As tabelas são do corujao; este
+projeto não cria nem migra nada.
 
 Cada imagem carrega o próprio código: depois de um `git pull`, é o `--build` que
 leva o código novo para os containers.
@@ -192,12 +216,6 @@ Se quiser ver só o backend:
 docker compose logs -f api
 ```
 
-Se quiser ver o dashboard:
-
-```bash
-docker compose logs -f dashboard
-```
-
 ---
 
 ## Parte 6: Testar o deploy
@@ -216,21 +234,20 @@ Resposta esperada:
 {"status":"ok"}
 ```
 
-### Dashboard direto
+### Pelo proxy reverso
 
 ```bash
-curl -I http://localhost:8501/
+curl https://DOMINIO/cpecorrige/api/health
 ```
 
-### Acesso pela porta 80 via Nginx
+### CORS
+
+A resposta precisa trazer `access-control-allow-origin` com a origem da
+carteirinha:
 
 ```bash
-curl -I http://localhost/
+curl -si -H "Origin: https://URL-DA-CARTEIRINHA.vercel.app" https://DOMINIO/cpecorrige/api/health | grep -i access-control
 ```
-
-Ou abra no navegador:
-
-- Dashboard: `http://IP_PUBLICO/`
 
 ---
 
@@ -241,9 +258,9 @@ Os arquivos relevantes já foram criados para a abordagem Docker:
 - [docker-compose.yml](docker-compose.yml)
 - [nginx-DEPRECATED.conf](nginx-DEPRECATED.conf) — não é mais usado; o proxy reverso do servidor acessa os containers pela rede `cpe-proxy`
 - [back/Dockerfile](back/Dockerfile)
-- [front/Dockerfile](front/Dockerfile)
-- [back/.dockerignore](back/.dockerignore) e [front/.dockerignore](front/.dockerignore)
-- [back/docker-entrypoint.sh](back/docker-entrypoint.sh) — roda as migrações do banco antes de subir a API
+- [back/.dockerignore](back/.dockerignore)
+- [back/docker-entrypoint.sh](back/docker-entrypoint.sh) — confere o banco do corujao antes de subir a API
+- [.env.example](.env.example) — modelo do `.env` (banco e CORS)
 - [docker-compose.dev.yml](docker-compose.dev.yml) — só para desenvolvimento (código montado do checkout, com reload)
 
 Esses arquivos já deixam o projeto pronto para rodar em Docker sem depender de `systemd`.
@@ -286,30 +303,21 @@ docker compose down -v
 
 ---
 
-## Parte 9: Persistência do SQLite
+## Parte 9: Dados e arquivos
 
-O SQLite é persistido via volume Docker:
+Os dados (simulados, questões, resultados e respostas) ficam no banco do
+corujao: o backup dele cobre a correção também.
 
-```yaml
-volumes:
-  sqlite-data:
-```
-
-Isso garante que o banco continue existindo mesmo quando o container é recriado.
-
-O volume `sqlite-data` é montado em `/var/lib/cpe` dentro do container e guarda
-tudo o que precisa sobreviver a um rebuild:
+Os arquivos de cada correção ficam no volume `grading-files`, montado em
+`/var/lib/cpe`:
 
 ```text
-/var/lib/cpe/cpe_omr.db      # banco (CPE_DATABASE_URL)
-/var/lib/cpe/gradings/       # ResultsByQuestion.csv e folhas marcadas de cada simulado (CPE_ARTIFACTS_DIR)
+/var/lib/cpe/gradings/<id do simulado>/   # ResultsByQuestion.csv e folhas marcadas (CPE_ARTIFACTS_DIR)
 ```
 
-> Versões anteriores montavam o volume em `/app/data`, por cima do pacote Python
-> `data` (modelos e migrações; hoje ele se chama `db`), o que fazia o container continuar usando a cópia
-> antiga desse código depois de um `git pull`. O volume é o mesmo: o
-> `cpe_omr.db` existente aparece em `/var/lib/cpe/cpe_omr.db` sem migração
-> manual. Basta `docker compose up -d --build`.
+> Versões anteriores guardavam um banco SQLite próprio no volume `sqlite-data`.
+> Ele não é mais usado nem apagado; para liberar o espaço, confira o nome com
+> `docker volume ls` e remova com `docker volume rm`.
 
 ---
 
@@ -325,7 +333,7 @@ Se você quiser expor a aplicação com HTTPS, há duas opções boas:
 
 ### Opção B — Certbot no host, com Nginx externo
 
-Se preferir terminar TLS no host em vez do container, você pode instalar um Nginx no host e configurar proxy reverso para `localhost:8501` (a API não é publicada no host).
+Se preferir terminar TLS no host em vez do container, publique a porta 8001 da API só em `127.0.0.1` e configure um Nginx no host como proxy reverso para ela.
 
 Mas para deploy simples e rápido em Oracle Cloud, a abordagem recomendada é:
 
@@ -360,11 +368,17 @@ Verifique a Security List da VM e confirme que o VCN está liberando as portas.
 docker compose logs -f api
 ```
 
-### Dashboard não carrega
+### O container da API reinicia sem parar
 
-```bash
-docker compose logs -f dashboard
-```
+Veja `docker compose logs api`. As mensagens de `[db.check]` dizem o problema:
+variável `DB_*` faltando no `.env`, senha diferente da do corujao, ou o banco
+inacessível (o corujao está rodando e na rede `cpe-proxy`?).
+
+### A aba Correção de Provas não carrega os dados
+
+Abra o console do navegador. Um erro de CORS significa que a origem da
+carteirinha não está em `CPE_CORS_ORIGINS`: corrija o `.env` e rode
+`docker compose up -d`.
 
 ---
 
@@ -374,7 +388,6 @@ docker compose logs -f dashboard
 - menos risco de venv e permissões quebradas em `/home`
 - processo de deploy mais repetível
 - atualização fácil via `git pull` + `docker compose up -d --build`
-- isolamento real entre backend e frontend
 
 ---
 
@@ -384,8 +397,8 @@ Para Oracle Cloud Free Tier, a opção mais simples e estável é:
 
 - VM Oracle Linux
 - Docker + Docker Compose
-- Nginx em container
-- SQLite em volume Docker
+- Caddy (repositório `deploy-servidor`) como proxy reverso
+- banco PostgreSQL do corujao
 
 Essa abordagem costuma ser bem mais confiável do que manter dois `systemd` separados e lidar com venvs e SELinux.
 

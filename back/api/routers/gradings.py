@@ -9,6 +9,7 @@ import io
 import json
 from datetime import date
 from typing import List, Optional
+from uuid import UUID
 
 import pandas as pd
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -18,7 +19,6 @@ from sqlalchemy.orm import Session
 
 from api import schemas
 from api.deps import get_db
-from db import repositories as repo
 from grading import artifacts
 from grading.ingest import SheetMetadata, ingest_results_by_question
 from grading.results import blank_sheets, load_results_by_question
@@ -26,20 +26,43 @@ from grading.results import blank_sheets, load_results_by_question
 router = APIRouter()
 
 
+@router.post("/answer-keys/preview", response_model=schemas.AnswerKeyPreviewOut)
+async def preview_answer_key(answer_key: UploadFile = File(...)):
+    """Read a gabarito the same way POST /gradings will, without grading anything.
+
+    The UI uses it to find the question/answer columns and to check the keys
+    against the chosen sheet before the upload of the images.
+    """
+    try:
+        frame = _read_answer_key(await answer_key.read(), answer_key.filename)
+    except ImportError as error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Não foi possível ler a planilha Excel: dependência ausente no servidor ({error}).",
+        )
+    except Exception as error:
+        raise HTTPException(
+            status_code=400, detail=f"Planilha do gabarito inválida: {error}"
+        )
+    frame.columns = [str(column).strip() for column in frame.columns]
+    frame = frame.fillna("").astype(str).apply(lambda column: column.str.strip())
+    return schemas.AnswerKeyPreviewOut(
+        columns=list(frame.columns), rows=frame.to_dict(orient="records")
+    )
+
+
 @router.post("/gradings/results-csv", response_model=schemas.GradingResultOut)
 async def ingest_results_csv_endpoint(
     results_csv: UploadFile = File(...),
     exam_name: str = Form(...),
     applied_on: Optional[date] = Form(default=None),
-    sequence: Optional[int] = Form(default=None),
-    student_names: Optional[str] = Form(default=None),
-    student_classes: Optional[str] = Form(default=None),
-    class_turnos: Optional[str] = Form(default=None),
+    students: Optional[str] = Form(default=None),
     db: Session = Depends(get_db),
 ):
-    """Ingest an already-graded ResultsByQuestion.csv plus metadata.
+    """Ingest an already-graded ResultsByQuestion.csv.
 
-    The *_json form fields are JSON objects mapping sheet file name -> value.
+    `students` is a JSON object mapping each sheet column (file name) to the
+    student's RA or name; a sheet left out is matched by its file name.
     """
     raw = await results_csv.read()
     try:
@@ -47,27 +70,9 @@ async def ingest_results_csv_endpoint(
     except Exception as error:
         raise HTTPException(status_code=400, detail=f"CSV inválido: {error}")
 
-    metadata = SheetMetadata(
-        exam_name=exam_name,
-        exam_applied_on=applied_on,
-        exam_sequence=sequence,
-        student_names=_parse_json_map(student_names),
-        student_classes=_parse_json_map(student_classes),
-        class_turnos=_parse_json_map(class_turnos),
-    )
-    sheets = ingest_results_by_question(db, results, metadata)
-    db.commit()
+    outcome = _ingest(db, results, exam_name, applied_on, students)
+    return _grading_result(outcome, warnings=_blank_sheet_warnings(results, outcome.sheets))
 
-    exam = repo.get_or_create_exam(db, exam_name)
-    db.commit()
-    warnings = _blank_sheet_warnings(results)
-    return schemas.GradingResultOut(
-        exam_id=exam.id,
-        exam_name=exam.name,
-        sheets_ingested=len(sheets),
-        students=[s.student.name for s in sheets],
-        warnings=warnings,
-    )
 
 @router.post("/gradings", response_model=schemas.GradingResultOut)
 async def grade_images_endpoint(
@@ -75,17 +80,14 @@ async def grade_images_endpoint(
     answer_key: UploadFile = File(...),
     exam_name: str = Form(...),
     applied_on: Optional[date] = Form(default=None),
-    sequence: Optional[int] = Form(default=None),
-    student_names: Optional[str] = Form(default=None),
-    student_classes: Optional[str] = Form(default=None),
-    class_turnos: Optional[str] = Form(default=None),
+    students: Optional[str] = Form(default=None),
     question_count: Optional[int] = Form(default=None),
     db: Session = Depends(get_db),
 ):
     """Grade uploaded sheet images with the OMR pipeline, then ingest.
 
     `question_count` (72, 80 or 90) selects the CPE sheet template; omitted,
-    the default sheet (80) is used.
+    the default sheet (80) is used. `students` works as in /gradings/results-csv.
 
     Imports the OMR pipeline lazily so the API loads without the OpenCV
     stack; a missing dependency surfaces as a clear 503 instead of an
@@ -129,37 +131,57 @@ async def grade_images_endpoint(
     except Exception as error:
         raise HTTPException(status_code=422, detail=str(error))
 
-    metadata = SheetMetadata(
-        exam_name=exam_name,
-        exam_applied_on=applied_on,
-        exam_sequence=sequence,
-        student_names=_parse_json_map(student_names),
-        student_classes=_parse_json_map(student_classes),
-        class_turnos=_parse_json_map(class_turnos),
-    )
-    sheets = ingest_results_by_question(db, graded.results, metadata)
-    db.commit()
-    exam = repo.get_or_create_exam(db, exam_name)
-    db.commit()
+    outcome = _ingest(db, graded.results, exam_name, applied_on, students, log=graded.log)
+    exam_id = outcome.resultados[0].id_avaliacao
     # Best effort: the answers are already saved, so a full disk must not
     # turn a finished correction into an error
     try:
-        artifacts.save(exam.id, graded.raw_csv, graded.marked_images)
+        artifacts.save(exam_id, graded.raw_csv, graded.marked_images)
     except OSError as error:
         graded.log += f"\nWARNING could not store the grading files: {error}"
+    return _grading_result(
+        outcome,
+        log=graded.log,
+        warnings=_blank_sheet_warnings(graded.results, outcome.sheets),
+    )
+
+
+def _ingest(db: Session, results, exam_name, applied_on, students, log=None):
+    """Store the sheets; fail the request when not one of them found its student."""
+    metadata = SheetMetadata(
+        exam_name=exam_name.strip(),
+        exam_applied_on=applied_on,
+        students=_parse_json_map(students),
+    )
+    outcome = ingest_results_by_question(db, results, metadata)
+    if not outcome.resultados:
+        db.rollback()
+        problems = "\n".join(outcome.warnings) or "Nenhuma folha encontrada na planilha."
+        detail = f"Nenhuma folha foi salva.\n{problems}"
+        if log:
+            detail += f"\n\n{log}"
+        raise HTTPException(status_code=422, detail=detail)
+    db.commit()
+    return outcome
+
+
+def _grading_result(outcome, log=None, warnings=()) -> schemas.GradingResultOut:
+    exam = outcome.resultados[0].avaliacao
     return schemas.GradingResultOut(
         exam_id=exam.id,
-        exam_name=exam.name,
-        sheets_ingested=len(sheets),
-        students=[s.student.name for s in sheets],
-        log=graded.log,
-        warnings=_blank_sheet_warnings(graded.results),
+        exam_name=exam.nome,
+        sheets_ingested=len(outcome.resultados),
+        sheets_skipped=outcome.skipped,
+        students=outcome.students,
+        log=log,
+        # The sheets that were not saved come first: they need action
+        warnings=[*outcome.warnings, *warnings],
     )
 
 
 # ------------------------------------------------------- grading files
 @router.get("/exams/{exam_id}/results-by-question.csv")
-def results_by_question_csv(exam_id: int):
+def results_by_question_csv(exam_id: UUID):
     """The raw ResultsByQuestion.csv of the exam's latest image grading."""
     path = artifacts.results_csv_path(exam_id)
     if path is None:
@@ -170,24 +192,25 @@ def results_by_question_csv(exam_id: int):
     return FileResponse(path, media_type="text/csv", filename=path.name)
 
 @router.get("/exams/{exam_id}/marked-sheets", response_model=List[str])
-def marked_sheets(exam_id: int):
+def marked_sheets(exam_id: UUID):
     """File names of the exam's sheets with the detected marks drawn on."""
     return artifacts.marked_sheet_names(exam_id)
 
 @router.get("/exams/{exam_id}/marked-sheets/{file_name}")
-def marked_sheet(exam_id: int, file_name: str):
+def marked_sheet(exam_id: UUID, file_name: str):
     path = artifacts.marked_sheet_path(exam_id, file_name)
     if path is None:
         raise HTTPException(status_code=404, detail="Folha não encontrada.")
     return FileResponse(path)
 
 
-def _blank_sheet_warnings(results: pd.DataFrame) -> List[str]:
-    """One message per sheet read without a single mark (saved all the same)."""
+def _blank_sheet_warnings(results: pd.DataFrame, saved_sheets: List[str]) -> List[str]:
+    """One message per saved sheet read without a single mark."""
     return [
         f"{sheet}: nenhuma marcação lida. A folha foi salva como em branco; "
         "confira o scan e corrija de novo se o aluno respondeu."
         for sheet in blank_sheets(results)
+        if sheet in saved_sheets
     ]
 
 
